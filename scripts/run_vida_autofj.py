@@ -9,7 +9,9 @@ Default input:
 
 Default output:
     outputs/vida_autofj_kbwt_ss/<family>/<dataset>/
-        predictions.csv
+        predictions.csv   standardized schema:
+                          target_id,target_value,source_id,source_value,score,score_type
+                          (score/score_type blank for AutoFJ)
         metrics.csv
         selected_config.json
         run.log
@@ -300,6 +302,308 @@ def write_metrics(output_dir: Path, metrics: dict[str, Any]) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Standardized prediction output
+# (target_id,target_value,source_id,source_value,score,score_type).
+#
+# The canonical dataset for kbwt/ss/wt is the raw source.csv/target.csv, not
+# the converted vida_autofj copy.  AutoFJ R-ids preserve raw source-row order
+# (R-id index == raw zero-based row index); AutoFJ L-ids are the first-
+# occurrence order of the normalized target join values in raw target.csv row
+# order (the converted target is deduplicated by join value).
+# ---------------------------------------------------------------------------
+
+STANDARDIZED_COLUMNS = [
+    "target_id",
+    "target_value",
+    "source_id",
+    "source_value",
+    "score",
+    "score_type",
+]
+
+
+def read_raw_table(path: Path) -> pd.DataFrame:
+    """Read a canonical raw table, preserving original cell strings."""
+    try:
+        frame = pd.read_csv(
+            path, dtype=str, keep_default_na=False, encoding="utf-8-sig"
+        )
+    except Exception as exc:
+        raise RunError(f"Could not read raw table {path}: {exc}") from exc
+    frame.columns = [str(column).strip() for column in frame.columns]
+    return frame
+
+
+def converter_display_value(value: Any) -> str:
+    """Mirror convert_vida_to_autofj.display_value ("" for NaN, else str)."""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(value)
+
+
+def converter_normalized_values(table_path: Path, column: str) -> list[str]:
+    """Value strings AutoFJ's converter actually compared for a raw table.
+
+    convert_vida_to_autofj.read_csv uses pandas dtype inference and writes
+    str(<parsed cell>), which is what makes the deduplicated L-id ordering
+    deterministic (e.g. raw "02108" is compared as "2108").
+    """
+    inferred = pd.read_csv(table_path, encoding="utf-8-sig")
+    actual = next(
+        (
+            str(c)
+            for c in inferred.columns
+            if str(c).casefold() == column.casefold()
+        ),
+        None,
+    )
+    if actual is None:
+        raise RunError(
+            f"Column {column!r} not found in {table_path}: "
+            f"{list(inferred.columns)!r}"
+        )
+    return [converter_display_value(value) for value in inferred[actual].tolist()]
+
+
+def raw_dataset_dir(dataset_dir: Path, input_root: Path, family: str) -> Path:
+    """Canonical raw dataset directory for a converted dataset dir."""
+    if family in ("kbwt", "ss", "wt"):
+        family_root = (input_root / family).resolve()
+        try:
+            relative = dataset_dir.resolve().relative_to(family_root)
+        except ValueError:
+            relative = None
+        if relative is not None:
+            candidate = (input_root.parent / family / relative).resolve()
+            if (candidate / "source.csv").is_file() and (
+                candidate / "target.csv"
+            ).is_file():
+                return candidate
+    return dataset_dir
+
+
+def resolve_raw_join_columns(
+    raw_dir: Path,
+    raw_source: pd.DataFrame,
+    raw_target: pd.DataFrame,
+) -> tuple[str, str]:
+    """Join-value columns from rows.txt (fallback: single columns)."""
+    src_col = tgt_col = None
+    rows_file = raw_dir / "rows.txt"
+    if rows_file.is_file():
+        for line in rows_file.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if ":" in line:
+                src_col, tgt_col = line.split(":", 1)
+                src_col, tgt_col = src_col.strip(), tgt_col.strip()
+                break
+
+    def find(df: pd.DataFrame, name: str | None) -> str | None:
+        if name is None:
+            return None
+        if name in df.columns:
+            return name
+        for column in df.columns:
+            if str(column).casefold() == name.casefold():
+                return column
+        return None
+
+    src_col = find(raw_source, src_col)
+    tgt_col = find(raw_target, tgt_col)
+    if src_col is None:
+        if len(raw_source.columns) == 1:
+            src_col = str(raw_source.columns[0])
+        else:
+            raise RunError(
+                f"Could not resolve raw source join column; "
+                f"columns={list(raw_source.columns)!r}"
+            )
+    if tgt_col is None:
+        if len(raw_target.columns) == 1:
+            tgt_col = str(raw_target.columns[0])
+        else:
+            raise RunError(
+                f"Could not resolve raw target join column; "
+                f"columns={list(raw_target.columns)!r}"
+            )
+    return src_col, tgt_col
+
+
+def parse_converted_id(identifier: Any, prefix: str) -> int:
+    """Parse an AutoFJ L/R id (e.g. 'R000123') into its zero-based index."""
+    text = str(identifier)
+    if not text.startswith(prefix) or not text[len(prefix):].isdigit():
+        raise RunError(f"Unexpected AutoFJ {prefix}-id {text!r}")
+    return int(text[len(prefix):])
+
+
+def l_id_to_raw_target(
+    converted_left_path: Path,
+    raw_target_path: Path,
+    raw_target_column: str,
+) -> list[tuple[int, str]]:
+    """Map each AutoFJ L-id to (first raw target row index, raw join value).
+
+    The converted left table is deduplicated by normalized value in raw target
+    row order, so each converted value is located at its first raw occurrence.
+    """
+    converted_left = pd.read_csv(converted_left_path, encoding="utf-8-sig")
+    if list(converted_left.columns) != ["id", "value"]:
+        raise RunError(
+            f"Unexpected converted left table columns in {converted_left_path}: "
+            f"{list(converted_left.columns)!r}"
+        )
+    converted_values = [
+        converter_display_value(value)
+        for value in converted_left["value"].tolist()
+    ]
+    raw_strings = read_raw_table(raw_target_path)[raw_target_column].astype(
+        str
+    ).tolist()
+    normalized = converter_normalized_values(raw_target_path, raw_target_column)
+    first_occurrence: dict[str, int] = {}
+    for row_index, normalized_value in enumerate(normalized):
+        if normalized_value not in first_occurrence:
+            first_occurrence[normalized_value] = row_index
+    mapping: list[tuple[int, str]] = []
+    for l_index, converted_value in enumerate(converted_values):
+        row_index = first_occurrence.get(converted_value)
+        if row_index is None:
+            raise RunError(
+                f"Converted target value {converted_value!r} (L-id {l_index}) "
+                f"was not found in raw target {raw_target_path}"
+            )
+        mapping.append((row_index, raw_strings[row_index]))
+    return mapping
+
+
+def verify_source_alignment(
+    converted_right_path: Path,
+    raw_source_path: Path,
+    raw_source_column: str,
+) -> None:
+    """AutoFJ R-ids must be raw source-row order; fail loudly otherwise."""
+    converted_right = pd.read_csv(converted_right_path, encoding="utf-8-sig")
+    converted_values = [
+        converter_display_value(value)
+        for value in converted_right["value"].tolist()
+    ]
+    raw_normalized = converter_normalized_values(
+        raw_source_path, raw_source_column
+    )
+    if len(converted_values) != len(raw_normalized) or any(
+        left != right
+        for left, right in zip(converted_values, raw_normalized)
+    ):
+        raise RunError(
+            "Converted right.csv is not position-aligned with the raw "
+            "source.csv; R-id -> raw row index mapping is unsafe."
+        )
+
+
+def autofj_join_value_column(left: pd.DataFrame, right: pd.DataFrame) -> str:
+    shared = sorted(
+        str(column)
+        for column in left.columns
+        if column in right.columns and str(column) != "id"
+    )
+    if len(shared) != 1:
+        raise RunError(
+            "Cannot resolve the AutoFJ join-value column; expected exactly "
+            f"one shared non-id column, got {shared!r}"
+        )
+    return shared[0]
+
+
+def build_standardized_predictions(
+    predictions: pd.DataFrame,
+    result: pd.DataFrame,
+    family: str,
+    dataset_dir: Path,
+    args: argparse.Namespace,
+    left: pd.DataFrame,
+    right: pd.DataFrame,
+) -> pd.DataFrame:
+    """Map AutoFJ (id_l,id_r) predictions onto canonical row IDs and values."""
+    if predictions.empty:
+        return pd.DataFrame(columns=STANDARDIZED_COLUMNS)
+
+    if family in ("autofj", "autofj_overlap"):
+        # IDs are already canonical; attach the original benchmark values.
+        value_column = autofj_join_value_column(left, right)
+        value_l = f"{value_column}_l"
+        value_r = f"{value_column}_r"
+        value_frame = result[["id_l", "id_r", value_l, value_r]].drop_duplicates()
+        merged = predictions.merge(value_frame, on=["id_l", "id_r"], how="left")
+        if merged[value_l].isna().any() or merged[value_r].isna().any():
+            raise RunError(
+                "AutoFJ result is missing the resolved join-value columns "
+                f"{value_l!r}/{value_r!r}"
+            )
+        return pd.DataFrame(
+            {
+                "target_id": merged["id_l"].astype(str),
+                "target_value": merged[value_l].astype(str),
+                "source_id": merged["id_r"].astype(str),
+                "source_value": merged[value_r].astype(str),
+                "score": "",
+                "score_type": "",
+            }
+        )
+
+    # kbwt / ss / wt: map converted ids back to the raw tables.
+    raw_dir = raw_dataset_dir(dataset_dir, args.input_root, family)
+    raw_source = read_raw_table(raw_dir / "source.csv")
+    raw_target = read_raw_table(raw_dir / "target.csv")
+    src_col, tgt_col = resolve_raw_join_columns(
+        raw_dir, raw_source, raw_target
+    )
+    verify_source_alignment(
+        dataset_dir / "right.csv", raw_dir / "source.csv", src_col
+    )
+    l_map = l_id_to_raw_target(
+        dataset_dir / "left.csv", raw_dir / "target.csv", tgt_col
+    )
+    raw_source_values = raw_source[src_col].astype(str).tolist()
+    raw_target_values = raw_target[tgt_col].astype(str).tolist()
+
+    rows: list[dict[str, str]] = []
+    for left_id, right_id in zip(
+        predictions["id_l"].tolist(), predictions["id_r"].tolist()
+    ):
+        source_index = parse_converted_id(right_id, "R")
+        target_index = parse_converted_id(left_id, "L")
+        if source_index >= len(raw_source_values):
+            raise RunError(
+                f"Predicted R-id {right_id!r} exceeds raw source rows "
+                f"({len(raw_source_values)})."
+            )
+        if target_index >= len(l_map):
+            raise RunError(
+                f"Predicted L-id {left_id!r} exceeds the converted target "
+                f"rows ({len(l_map)})."
+            )
+        target_row, target_value = l_map[target_index]
+        occurrences = raw_target_values.count(target_value)
+        target_id = str(target_row) if occurrences == 1 else ""
+        rows.append(
+            {
+                "target_id": target_id,
+                "target_value": target_value,
+                "source_id": str(source_index),
+                "source_value": raw_source_values[source_index],
+                "score": "",
+                "score_type": "",
+            }
+        )
+    return pd.DataFrame(rows, columns=STANDARDIZED_COLUMNS)
+
+
 def run_dataset(
     family: str,
     dataset_name: str,
@@ -376,7 +680,16 @@ def run_dataset(
                     .drop_duplicates()
                     .reset_index(drop=True)
                 )
-                predictions.to_csv(
+                standardized = build_standardized_predictions(
+                    predictions=predictions,
+                    result=result,
+                    family=family,
+                    dataset_dir=dataset_dir,
+                    args=args,
+                    left=left,
+                    right=right,
+                )
+                standardized.to_csv(
                     output_dir / "predictions.csv",
                     index=False,
                     encoding="utf-8",
